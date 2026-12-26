@@ -16,11 +16,11 @@ rules:
     resources: ["persistentvolumeclaims"]
     verbs: ["list"]
   - apiGroups: ["apps"]
-    resources: ["deployments"]
+    resources: ["deployments", "statefulsets"]
     verbs: ["get", "list"]
   - apiGroups: ["apps"]
-    resources: ["deployments/scale"]
-    verbs: ["patch"]
+    resources: ["deployments/scale", "statefulsets/scale"]
+    verbs: ["update"]
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
     verbs: ["list"]
@@ -61,7 +61,7 @@ spec:
       serviceAccountName: ups-k8s-scaler
       containers:
         - name: ups-k8s-scaler
-          image: ghcr.io/growse/ups-k8s-scaler:main
+          image: ghcr.io/growse/ups-k8s-scaler:latest
           resources:
             limits:
               cpu: 200m
@@ -70,11 +70,7 @@ spec:
               cpu: 100m
               memory: 128M
           env:
-            - name: UPSMON_HOST
-              value: "ups_host"
-            - name: UPSMON_USERNAME
-              value: "upsmon"
-            - name: UPSMON_PASSWORD
-              value: "fixmepass"
-            - name: UPSMON_MINONLINE
-              value: "1"
+            - name: UPSD_HOSTNAME
+              value: "ups.example.com"
+            - name: UPSD_PORT
+              value: "3493"

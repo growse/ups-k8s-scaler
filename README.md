@@ -51,7 +51,7 @@ $
 ### Docker locally
 
 ```shell
-$ docker run --rm -it -e KUBECONFIG=/kubeConfig  -e UPSD_HOSTNAME=my-hostname.example.com -v/home/growse/.kube/config:/kubeConfig ghcr.io/growse/ups-k8s-scaler:main
+$ docker run --rm -it -e KUBECONFIG=/kubeConfig  -e UPSD_HOSTNAME=my-hostname.example.com -v/home/growse/.kube/config:/kubeConfig ghcr.io/growse/ups-k8s-scaler:latest
 $
 ```
 
