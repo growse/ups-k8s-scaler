@@ -6,9 +6,14 @@ import io.kotest.matchers.booleans.shouldBeFalse
 import io.kotest.matchers.booleans.shouldBeTrue
 import io.kotest.matchers.result.shouldBeFailure
 import io.kotest.matchers.result.shouldBeSuccess
+import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
 import java.util.LinkedList
 import java.util.Queue
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.delay
 
 internal class UPSClientTest :
     FunSpec({
@@ -144,7 +149,7 @@ internal class UPSClientTest :
                         "END LIST UPS",
                     ),
                 upsName = "test",
-                getStatusVarResponse = "VAR ups ups.status \"LB\"",
+                getStatusVarResponse = "VAR ups ups.status \"OB DISCHRG LB\"",
             )
         var onlineToggle = false
         var onbatteryToggle = false
@@ -233,7 +238,83 @@ internal class UPSClientTest :
         onbatteryToggle.shouldBeFalse()
         lowBatteryToggle.shouldBeFalse()
       }
+
+      /**
+       * Runs a monitor through some statuses, with slow callbacks for the given states. Returns the
+       * callbacks that started, and the ones that ran to completion.
+       */
+      suspend fun runThroughStatuses(
+          statuses: List<String>,
+          callbackStates: List<Client.UPSStates>,
+      ): Pair<List<Client.UPSStates>, List<Client.UPSStates>> {
+        val started = CopyOnWriteArrayList<Client.UPSStates>()
+        val completed = CopyOnWriteArrayList<Client.UPSStates>()
+        val callbacks = callbackStates.associateWith { state ->
+          suspend {
+            started.add(state)
+            delay(1.seconds)
+            completed.add(state)
+            Unit
+          }
+        }
+        val result = Client(SequenceTransport(statuses), callbacks, 50.milliseconds).connect()
+        result.shouldBeSuccess()
+        result.getOrNull()?.join()
+        return started to completed
+      }
+
+      val onLine = Client.UPSStates.OnLine
+      val onBattery = Client.UPSStates.OnBattery
+      val lowBattery = Client.UPSStates.LowBattery
+
+      test("a low battery action isn't cancelled when the UPS flaps back to on battery") {
+        runThroughStatuses(listOf("OB LB", "OB"), listOf(onLine, lowBattery)) shouldBe
+            (listOf(lowBattery) to listOf(lowBattery))
+      }
+
+      test("a low battery action isn't restarted when the UPS returns to low battery") {
+        runThroughStatuses(listOf("OB LB", "OB", "OB LB"), listOf(onLine, lowBattery)) shouldBe
+            (listOf(lowBattery) to listOf(lowBattery))
+      }
+
+      test("an on battery action isn't cancelled when the battery becomes low") {
+        runThroughStatuses(listOf("OB", "OB LB"), listOf(onLine, onBattery)) shouldBe
+            (listOf(onBattery) to listOf(onBattery))
+      }
+
+      test("a low battery action is cancelled and replaced when the UPS comes back online") {
+        runThroughStatuses(listOf("OB LB", "OL"), listOf(onLine, lowBattery)) shouldBe
+            (listOf(lowBattery, onLine) to listOf(onLine))
+      }
     }) {
+  /** Serves each status in turn, and then disconnects */
+  class SequenceTransport(statuses: List<String>) : Transport {
+    private val remaining = LinkedList(statuses)
+    private val responses = LinkedList<String>()
+
+    override var isConnected = false
+      private set
+
+    override fun writeLine(line: String) {
+      if (line == "LIST UPS") {
+        responses.addAll(listOf("BEGIN LIST UPS", "UPS test \"dummy\"", "END LIST UPS"))
+      } else {
+        responses.add("VAR test ups.status \"${remaining.remove()}\"")
+        isConnected = remaining.isNotEmpty()
+      }
+    }
+
+    override fun readLine(): String = responses.remove()
+
+    override fun connect() {
+      isConnected = true
+    }
+
+    override fun close() {
+      isConnected = false
+    }
+  }
+
   class PretendTransport(
       private val listUpsCommandResponse: List<String> =
           listOf(

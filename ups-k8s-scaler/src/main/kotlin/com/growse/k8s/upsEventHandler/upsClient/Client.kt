@@ -15,13 +15,16 @@ import mu.KotlinLogging
  * their status
  *
  * @property transport A [Transport] instance to handle the underlying network communication
+ * @property callbackMap what to do when the UPS enters each state. States without a callback don't
+ *   interrupt an action that's already running
+ * @property monitorDelay how long to wait between polls of the UPS status
  */
 class Client(
     private val transport: Transport,
     private val callbackMap: Map<UPSStates, suspend () -> Unit>,
+    private val monitorDelay: Duration = 2.seconds,
 ) {
   private val logger = KotlinLogging.logger {}
-  private val monitorDelay: Duration = 2.seconds
 
   /**
    * Sends a command to the UPS, and reads the response back.
@@ -117,6 +120,7 @@ class Client(
     logger.info { "Monitoring UPS: $ups" }
     var previousState: UPSStates? = null
     var job: Job? = null
+    var jobState: UPSStates? = null
     while (transport.isConnected) {
       delay(monitorDelay)
       logger.trace("Checking UPS status")
@@ -129,13 +133,18 @@ class Client(
               if (previousState == null || previousState != upsState) {
                 previousState = upsState
                 logger.info { "UPS ${ups.name} changed state to ${upsStateValue.value}" }
-                job?.run {
-                  if (this.isActive) {
-                    logger.warn("Cancelling currently running scale task")
-                    cancelAndJoin()
+                val callback = callbackMap[upsState]
+                val alreadyRunning = jobState == upsState && job?.isActive == true
+                if (callback != null && !alreadyRunning) {
+                  job?.run {
+                    if (this.isActive) {
+                      logger.warn("Cancelling currently running scale task")
+                      cancelAndJoin()
+                    }
                   }
+                  jobState = upsState
+                  job = CoroutineScope(Dispatchers.Default).launch { callback() }
                 }
-                job = CoroutineScope(Dispatchers.Default).launch { callbackMap[upsState]?.invoke() }
               }
             }
             else -> {
@@ -224,14 +233,29 @@ class Client(
     ;
 
     companion object {
+      private const val FORCED_SHUTDOWN_FLAG = "FSD"
+
       /**
-       * Converts a NUT-represented status into an enum instance
+       * Converts a NUT-represented status into an enum instance. A NUT status is a space-separated
+       * set of flags, e.g. "OB DISCHRG LB", so every flag has to be considered.
+       *
+       * A forced shutdown (FSD) means power is about to be cut, so is treated as a low battery even
+       * if the UPS is on line power. Otherwise, being on line power wins over a low battery, as the
+       * battery is just recharging.
        *
        * @param arg the NUT-represented status to parse
        * @return An instance of [UPSStates], or null if the input couldn't be parsed
        */
-      fun parse(arg: String): UPSStates? =
-          values().firstOrNull { it.statusCode == arg.split(" ")[0] }
+      fun parse(arg: String): UPSStates? {
+        val flags = arg.split(" ")
+        return when {
+          FORCED_SHUTDOWN_FLAG in flags -> LowBattery
+          OnLine.statusCode in flags -> OnLine
+          LowBattery.statusCode in flags -> LowBattery
+          OnBattery.statusCode in flags -> OnBattery
+          else -> null
+        }
+      }
     }
   }
 
