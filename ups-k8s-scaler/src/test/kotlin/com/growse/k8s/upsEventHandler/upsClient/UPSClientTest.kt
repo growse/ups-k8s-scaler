@@ -8,6 +8,7 @@ import io.kotest.matchers.result.shouldBeFailure
 import io.kotest.matchers.result.shouldBeSuccess
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.types.shouldBeInstanceOf
+import java.io.IOException
 import java.util.LinkedList
 import java.util.Queue
 import java.util.concurrent.CopyOnWriteArrayList
@@ -97,6 +98,7 @@ internal class UPSClientTest :
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
                     monitorDelay = 50.milliseconds,
+                    maxReconnectAttempts = 0,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -132,6 +134,7 @@ internal class UPSClientTest :
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
                     monitorDelay = 50.milliseconds,
+                    maxReconnectAttempts = 0,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -167,6 +170,7 @@ internal class UPSClientTest :
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
                     monitorDelay = 50.milliseconds,
+                    maxReconnectAttempts = 0,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -202,6 +206,7 @@ internal class UPSClientTest :
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
                     monitorDelay = 50.milliseconds,
+                    maxReconnectAttempts = 0,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -237,6 +242,7 @@ internal class UPSClientTest :
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
                     monitorDelay = 50.milliseconds,
+                    maxReconnectAttempts = 0,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -253,6 +259,7 @@ internal class UPSClientTest :
       suspend fun runThroughStatuses(
           statuses: List<String>,
           callbackStates: List<Client.UPSStates>,
+          transport: SequenceTransport = SequenceTransport(statuses),
       ): Pair<List<Client.UPSStates>, List<Client.UPSStates>> {
         val started = CopyOnWriteArrayList<Client.UPSStates>()
         val completed = CopyOnWriteArrayList<Client.UPSStates>()
@@ -264,7 +271,15 @@ internal class UPSClientTest :
             Unit
           }
         }
-        val result = Client(SequenceTransport(statuses), callbacks, 50.milliseconds).connect()
+        val result =
+            Client(
+                    transport,
+                    callbacks,
+                    monitorDelay = 50.milliseconds,
+                    maxReconnectAttempts = 3,
+                    initialReconnectDelay = 10.milliseconds,
+                )
+                .connect()
         result.shouldBeSuccess()
         result.getOrNull()?.join()
         return started to completed
@@ -294,6 +309,35 @@ internal class UPSClientTest :
             (listOf(lowBattery, onLine) to listOf(onLine))
       }
 
+      test("an action carries on without restarting when the connection drops") {
+        runThroughStatuses(
+            listOf("OB LB", SequenceTransport.DISCONNECT, "OB LB"),
+            listOf(onLine, lowBattery),
+        ) shouldBe (listOf(lowBattery) to listOf(lowBattery))
+      }
+
+      test("a state change is noticed after reconnecting") {
+        val statuses = listOf("OB", SequenceTransport.DISCONNECT, "OB LB")
+        val transport = SequenceTransport(statuses, failedReconnects = 2)
+        runThroughStatuses(statuses, listOf(onLine, lowBattery), transport) shouldBe
+            (listOf(lowBattery) to listOf(lowBattery))
+        transport.connections shouldBe 2
+      }
+
+      test("the connection is replaced after a timeout") {
+        val statuses = listOf(SequenceTransport.TIMEOUT, "OB LB")
+        val transport = SequenceTransport(statuses)
+        runThroughStatuses(statuses, listOf(onLine, lowBattery), transport) shouldBe
+            (listOf(lowBattery) to listOf(lowBattery))
+        transport.connections shouldBe 2
+      }
+
+      test("failing to connect in the first place returns a failure") {
+        val result = Client(SequenceTransport(emptyList()), mapOf()).connect()
+        result.shouldBeFailure()
+        result.exceptionOrNull().shouldBeInstanceOf<IOException>()
+      }
+
       test("an action that never finishes is cancelled once the UPS has been disconnected") {
         var cancelled = false
         val callback = suspend {
@@ -308,6 +352,7 @@ internal class UPSClientTest :
                     SequenceTransport(listOf("OB LB")),
                     mapOf(lowBattery to callback),
                     monitorDelay = 50.milliseconds,
+                    maxReconnectAttempts = 0,
                     disconnectGracePeriod = 500.milliseconds,
                 )
                 .connect()
@@ -315,10 +360,16 @@ internal class UPSClientTest :
         cancelled.shouldBeTrue()
       }
     }) {
-  /** Serves each status in turn, and then disconnects */
-  class SequenceTransport(statuses: List<String>) : Transport {
+  /**
+   * Serves each status in turn, and then disconnects and can't be reconnected. A status can also be
+   * [DISCONNECT] or [TIMEOUT], to fail in that way instead.
+   */
+  class SequenceTransport(statuses: List<String>, private var failedReconnects: Int = 0) :
+      Transport {
     private val remaining = LinkedList(statuses)
     private val responses = LinkedList<String>()
+    var connections = 0
+      private set
 
     override var isConnected = false
       private set
@@ -327,19 +378,35 @@ internal class UPSClientTest :
       if (line == "LIST UPS") {
         responses.addAll(listOf("BEGIN LIST UPS", "UPS test \"dummy\"", "END LIST UPS"))
       } else {
-        responses.add("VAR test ups.status \"${remaining.remove()}\"")
-        isConnected = remaining.isNotEmpty()
+        responses.add(remaining.remove())
       }
     }
 
-    override fun readLine(): String = responses.remove()
+    override fun readLine(): String {
+      val response = responses.remove()
+      if (response == DISCONNECT || remaining.isEmpty()) isConnected = false
+      return when {
+        response == DISCONNECT -> throw IOException("Disconnected")
+        response == TIMEOUT -> throw Transport.TimeoutException()
+        response.contains("UPS") -> response
+        else -> "VAR test ups.status \"$response\""
+      }
+    }
 
     override fun connect() {
+      if (remaining.isEmpty()) throw IOException("Nothing left")
+      if (connections > 0 && failedReconnects-- > 0) throw IOException("Connection refused")
+      connections++
       isConnected = true
     }
 
     override fun close() {
       isConnected = false
+    }
+
+    companion object {
+      const val DISCONNECT = "DISCONNECT"
+      const val TIMEOUT = "TIMEOUT"
     }
   }
 

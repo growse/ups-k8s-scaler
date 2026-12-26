@@ -20,16 +20,23 @@ import mu.KotlinLogging
  * @property callbackMap what to do when the UPS enters each state. States without a callback don't
  *   interrupt an action that's already running
  * @property monitorDelay how long to wait between polls of the UPS status
- * @property disconnectGracePeriod how long a running action gets to finish after the connection to
- *   the UPS is lost. Actions can retry forever, and we shouldn't stay disconnected that long
+ * @property maxReconnectAttempts how many times in a row to try reconnecting to the UPS before
+ *   giving up. Any running action carries on in the meantime
+ * @property initialReconnectDelay how long to wait before the first reconnection attempt. This
+ *   doubles with every attempt, up to [maxReconnectDelay]
+ * @property disconnectGracePeriod how long a running action gets to finish after giving up on
+ *   reconnecting. Actions can retry forever, and we shouldn't stay disconnected that long
  */
 class Client(
     private val transport: Transport,
     private val callbackMap: Map<UPSStates, suspend () -> Unit>,
     private val monitorDelay: Duration = 2.seconds,
+    private val maxReconnectAttempts: Int = 10,
+    private val initialReconnectDelay: Duration = 1.seconds,
     private val disconnectGracePeriod: Duration = 5.minutes,
 ) {
   private val logger = KotlinLogging.logger {}
+  private val maxReconnectDelay: Duration = 30.seconds
 
   /**
    * Sends a command to the UPS, and reads the response back.
@@ -117,6 +124,31 @@ class Client(
   }
 
   /**
+   * Tries to reconnect the transport
+   *
+   * @return true if it's connected, false if it gave up
+   */
+  private suspend fun reconnect(): Boolean {
+    var reconnectDelay = initialReconnectDelay
+    for (attempt in 1..maxReconnectAttempts) {
+      logger.warn {
+        "Not connected to UPS, reconnecting in $reconnectDelay ($attempt/$maxReconnectAttempts)"
+      }
+      delay(reconnectDelay)
+      try {
+        transport.connect()
+        logger.info { "Reconnected to UPS" }
+        return true
+      } catch (e: java.io.IOException) {
+        logger.error(e) { "Unable to reconnect to UPS" }
+      }
+      reconnectDelay = (reconnectDelay * 2).coerceAtMost(maxReconnectDelay)
+    }
+    logger.error { "Lost connection to UPS, giving up" }
+    return false
+  }
+
+  /**
    * Polls a UPS for its status. If it changes, do something
    *
    * @param ups the UPS instance to poll the status of
@@ -126,7 +158,7 @@ class Client(
     var previousState: UPSStates? = null
     var job: Job? = null
     var jobState: UPSStates? = null
-    while (transport.isConnected) {
+    while (transport.isConnected || reconnect()) {
       delay(monitorDelay)
       logger.trace("Checking UPS status")
       when (val upsStateValue = getUPSStatus(ups.name)) {
@@ -158,7 +190,10 @@ class Client(
           }
         }
         is UPSResponse.Timeout -> {
-          logger.warn { "Timed out polling UPS status, will retry next cycle" }
+          // The connection might be dead, and if it isn't then the late response would get mistaken
+          // for the response to the next command
+          logger.warn { "Timed out polling UPS status, dropping the connection" }
+          transport.close()
         }
         else -> {
           logger.error("Unexpected response from UPS status call: $upsStateValue")
@@ -180,7 +215,11 @@ class Client(
    * monitoring one of them
    */
   suspend fun connect(): Result<Job> {
-    transport.connect()
+    try {
+      transport.connect()
+    } catch (e: java.io.IOException) {
+      return Result.failure(e)
+    }
     if (transport.isConnected) {
       logger.info { "Connected to UPS" }
       return when (val upsListResponse = listUps()) {
@@ -218,11 +257,11 @@ class Client(
 
     data class UPSVariable(val name: String, val value: String) : UPSResponse()
 
-    object Timeout : UPSResponse()
+    data object Timeout : UPSResponse()
 
-    object NoResponse : UPSResponse()
+    data object NoResponse : UPSResponse()
 
-    object UnKnownResponse : UPSResponse()
+    data object UnKnownResponse : UPSResponse()
   }
 
   /**
@@ -271,9 +310,9 @@ class Client(
     }
   }
 
-  class NoUPSFoundException : Throwable()
+  class NoUPSFoundException : Throwable("No UPS devices found")
 
-  class TransportNotConnectedException : Throwable()
+  class TransportNotConnectedException : Throwable("Not connected to upsd")
 
   class UnexpectedResultException(val upsResponse: UPSResponse) : Throwable() {
     override val message: String

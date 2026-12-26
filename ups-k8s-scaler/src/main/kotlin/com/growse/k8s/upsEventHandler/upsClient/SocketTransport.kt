@@ -5,6 +5,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import mu.KotlinLogging
@@ -16,6 +17,11 @@ import mu.KotlinLogging
  * @property port TCP Port to connect on
  */
 class SocketTransport(private val host: String, private val port: UShort) : Transport {
+  private companion object {
+    const val CONNECT_TIMEOUT_MS = 5000
+    const val READ_TIMEOUT_MS = 3000
+  }
+
   private val logger = KotlinLogging.logger {}
   private var socket = Socket()
   private var reader: BufferedReader? = null
@@ -24,7 +30,19 @@ class SocketTransport(private val host: String, private val port: UShort) : Tran
 
   override fun connect() {
     logger.info { "Connecting to $host:$port" }
-    socket = Socket(host, port.toInt()).apply { soTimeout = 3000 }
+    close()
+    // Not inside the apply, where `port` would be the port of the new socket
+    val address = InetSocketAddress(host, port.toInt())
+    socket =
+        Socket().apply {
+          soTimeout = READ_TIMEOUT_MS
+          try {
+            connect(address, CONNECT_TIMEOUT_MS)
+          } catch (e: IOException) {
+            close()
+            throw e
+          }
+        }
     reader = BufferedReader(InputStreamReader(socket.getInputStream()))
     writer = OutputStreamWriter(socket.getOutputStream())
     connected = true
@@ -59,8 +77,7 @@ class SocketTransport(private val host: String, private val port: UShort) : Tran
 
   override fun close() {
     connected = false
-    reader?.close()
-    writer?.close()
+    // This also closes the streams
     socket.close()
   }
 }

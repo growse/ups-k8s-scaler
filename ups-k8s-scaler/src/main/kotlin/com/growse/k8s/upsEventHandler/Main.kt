@@ -119,9 +119,16 @@ class Main : CliktCommand(name = "ups-k8s-scaler") {
                     ),
                 )
                 .connect()
-                .onSuccess { job -> job.also { logger.info { "Monitor job started" } }.join() }
+                .onSuccess { job ->
+                  logger.info { "Monitor job started" }
+                  job.join()
+                  // Monitoring only stops if the connection is lost and can't be re-established
+                  logger.error { "Stopped monitoring UPS" }
+                  throw ProgramResult(1)
+                }
                 .onFailure { throwable ->
-                  logger.error(throwable.cause) { "Unable to monitor UPS" }
+                  logger.error(throwable) { "Unable to monitor UPS" }
+                  throw ProgramResult(1)
                 }
           }
         }
