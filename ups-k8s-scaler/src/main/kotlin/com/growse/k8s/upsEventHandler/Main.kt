@@ -10,7 +10,7 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parameters.types.int
 import com.growse.k8s.upsEventHandler.k8s.ScaleDirection
 import com.growse.k8s.upsEventHandler.k8s.checkK8sConnectivity
-import com.growse.k8s.upsEventHandler.k8s.scaleK8sResources
+import com.growse.k8s.upsEventHandler.k8s.scaleK8sResourcesWithRetry
 import com.growse.k8s.upsEventHandler.upsClient.Client
 import com.growse.k8s.upsEventHandler.upsClient.SocketTransport
 import io.kubernetes.client.openapi.Configuration
@@ -26,6 +26,7 @@ import org.slf4j.LoggerFactory
 private val logger = KotlinLogging.logger {}
 
 const val DEFAULT_UPSD_PORT = 3493
+const val ONE_SHOT_MAX_ATTEMPTS = 5
 
 class Main : CliktCommand(name = "ups-k8s-scaler") {
   private val scaleDownImmediatelyOnPowerLoss: Boolean by
@@ -66,6 +67,12 @@ class Main : CliktCommand(name = "ups-k8s-scaler") {
   private val dryRun: Boolean by option(help = "Dry run scaling actions", envvar = "DRY_RUN").flag()
   private val debug: Boolean by option(help = "Enable debug logging", envvar = "DEBUG_LOG").flag()
 
+  private suspend fun scaleOnce(direction: ScaleDirection) {
+    if (!scaleK8sResourcesWithRetry(direction, dryRun, maxAttempts = ONE_SHOT_MAX_ATTEMPTS)) {
+      throw ProgramResult(1)
+    }
+  }
+
   override fun run() {
     runBlocking {
       launch {
@@ -86,9 +93,9 @@ class Main : CliktCommand(name = "ups-k8s-scaler") {
           exitProcess(1)
         }
         if (scaleDownImmediately) {
-          scaleK8sResources(ScaleDirection.DOWN, dryRun)
+          scaleOnce(ScaleDirection.DOWN)
         } else if (scaleUpImmediately) {
-          scaleK8sResources(ScaleDirection.UP, dryRun)
+          scaleOnce(ScaleDirection.UP)
         } else {
           checkK8sConnectivity()
               .onFailure {
@@ -100,12 +107,15 @@ class Main : CliktCommand(name = "ups-k8s-scaler") {
             Client(
                     it,
                     mapOf(
-                        Client.UPSStates.OnLine to { scaleK8sResources(ScaleDirection.UP, dryRun) },
+                        Client.UPSStates.OnLine to
+                            {
+                              scaleK8sResourcesWithRetry(ScaleDirection.UP, dryRun)
+                            },
                         (if (scaleDownImmediatelyOnPowerLoss) {
                           Client.UPSStates.OnBattery
                         } else {
                           Client.UPSStates.LowBattery
-                        }) to { scaleK8sResources(ScaleDirection.DOWN, dryRun) },
+                        }) to { scaleK8sResourcesWithRetry(ScaleDirection.DOWN, dryRun) },
                     ),
                 )
                 .connect()

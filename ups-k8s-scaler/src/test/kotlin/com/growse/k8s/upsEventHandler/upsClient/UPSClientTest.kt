@@ -13,7 +13,9 @@ import java.util.Queue
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 
 internal class UPSClientTest :
     FunSpec({
@@ -285,6 +287,27 @@ internal class UPSClientTest :
       test("a low battery action is cancelled and replaced when the UPS comes back online") {
         runThroughStatuses(listOf("OB LB", "OL"), listOf(onLine, lowBattery)) shouldBe
             (listOf(lowBattery, onLine) to listOf(onLine))
+      }
+
+      test("an action that never finishes is cancelled once the UPS has been disconnected") {
+        var cancelled = false
+        val callback = suspend {
+          try {
+            awaitCancellation()
+          } finally {
+            cancelled = true
+          }
+        }
+        val result =
+            Client(
+                    SequenceTransport(listOf("OB LB")),
+                    mapOf(lowBattery to callback),
+                    monitorDelay = 50.milliseconds,
+                    disconnectGracePeriod = 500.milliseconds,
+                )
+                .connect()
+        withTimeout(10.seconds) { result.getOrThrow().join() }
+        cancelled.shouldBeTrue()
       }
     }) {
   /** Serves each status in turn, and then disconnects */

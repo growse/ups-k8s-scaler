@@ -1,6 +1,7 @@
 package com.growse.k8s.upsEventHandler.upsClient
 
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -8,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import mu.KotlinLogging
 
 /**
@@ -18,11 +20,14 @@ import mu.KotlinLogging
  * @property callbackMap what to do when the UPS enters each state. States without a callback don't
  *   interrupt an action that's already running
  * @property monitorDelay how long to wait between polls of the UPS status
+ * @property disconnectGracePeriod how long a running action gets to finish after the connection to
+ *   the UPS is lost. Actions can retry forever, and we shouldn't stay disconnected that long
  */
 class Client(
     private val transport: Transport,
     private val callbackMap: Map<UPSStates, suspend () -> Unit>,
     private val monitorDelay: Duration = 2.seconds,
+    private val disconnectGracePeriod: Duration = 5.minutes,
 ) {
   private val logger = KotlinLogging.logger {}
 
@@ -160,7 +165,14 @@ class Client(
         }
       }
     }
-    job?.join()
+    job?.let {
+      if (withTimeoutOrNull(disconnectGracePeriod) { it.join() } == null) {
+        logger.warn {
+          "Scale task still running $disconnectGracePeriod after disconnect, cancelling"
+        }
+        it.cancelAndJoin()
+      }
+    }
   }
 
   /**

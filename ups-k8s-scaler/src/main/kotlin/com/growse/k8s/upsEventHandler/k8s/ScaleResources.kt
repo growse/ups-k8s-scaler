@@ -6,10 +6,13 @@ import io.kubernetes.client.openapi.apis.AppsV1Api
 import io.kubernetes.client.openapi.apis.CoreV1Api
 import io.kubernetes.client.openapi.apis.StorageV1Api
 import io.kubernetes.client.openapi.models.V1Deployment
+import io.kubernetes.client.openapi.models.V1ObjectMeta
 import io.kubernetes.client.openapi.models.V1Scale
 import io.kubernetes.client.openapi.models.V1ScaleSpec
 import io.kubernetes.client.openapi.models.V1StatefulSet
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.yield
 import mu.KotlinLogging
@@ -34,10 +37,54 @@ private val logger = KotlinLogging.logger {}
 fun checkK8sConnectivity(): Result<Unit> =
     StorageV1Api().maybeListStorageClass(labelSelector = STORAGE_CLASS_LABEL_SELECTOR).map {}
 
-suspend fun scaleK8sResources(
+/**
+ * Scales everything, and keeps trying until it's all been accepted by the k8s API. Each attempt
+ * looks up the resources afresh. Cancel the calling coroutine to give up early.
+ *
+ * @param maxAttempts how many times to try before giving up, or null to never give up
+ * @return true if everything was scaled, false if it gave up
+ */
+suspend fun scaleK8sResourcesWithRetry(
     scaleDirection: ScaleDirection,
     dryRun: Boolean = false,
-) {
+    maxAttempts: Int? = null,
+    initialRetryDelay: Duration = 1.seconds,
+    maxRetryDelay: Duration = 30.seconds,
+): Boolean {
+  var retryDelay = initialRetryDelay
+  var attempt = 1
+  while (true) {
+    val succeeded =
+        try {
+          scaleK8sResources(scaleDirection, dryRun)
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          logger.error(e) { "Unexpected error scaling $scaleDirection" }
+          false
+        }
+    if (succeeded) {
+      return true
+    }
+    if (maxAttempts != null && attempt >= maxAttempts) {
+      logger.error { "Scaling $scaleDirection failed after $attempt attempts, giving up" }
+      return false
+    }
+    logger.warn { "Scaling $scaleDirection attempt $attempt failed, retrying in $retryDelay" }
+    delay(retryDelay)
+    retryDelay = (retryDelay * 2).coerceAtMost(maxRetryDelay)
+    attempt++
+  }
+}
+
+/**
+ * Makes a single attempt at scaling everything. A failure to scale one resource doesn't stop the
+ * others from being scaled.
+ *
+ * @return true if everything was scaled, false if anything failed
+ */
+private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Boolean): Boolean {
+  var succeeded = true
   // names of storage classes that are maybe about to go away
 
   val storageClassNames =
@@ -45,7 +92,7 @@ suspend fun scaleK8sResources(
           .maybeListStorageClass(labelSelector = STORAGE_CLASS_LABEL_SELECTOR)
           .getOrElse {
             logger.error(it) { "Unable to list StorageClassNames" }
-            return
+            return false
           }
           .items
           .mapNotNull { storageClass -> storageClass.metadata?.name }
@@ -58,7 +105,7 @@ suspend fun scaleK8sResources(
           .maybeListPersistentVolumeClaimForAllNamespaces()
           .getOrElse {
             logger.error(it) { "Unable to list PersistentVolumeClaims" }
-            return
+            return false
           }
           .items
           .filter { storageClassNames.contains(it.spec?.storageClassName) }
@@ -72,7 +119,7 @@ suspend fun scaleK8sResources(
           .maybeListStatefulSetForAllNamespaces()
           .getOrElse {
             logger.error(it) { "Unable to list StatefulSets" }
-            return
+            return false
           }
           .items
           .filter {
@@ -90,7 +137,7 @@ suspend fun scaleK8sResources(
           .maybeListDeploymentForAllNamespaces()
           .getOrElse {
             logger.error(it) { "Unable to list Deployments" }
-            return
+            return false
           }
           .items
           .filter { deployment ->
@@ -162,7 +209,9 @@ suspend fun scaleK8sResources(
           val scale =
               V1Scale().apply {
                 spec = V1ScaleSpec().replicas(it.desiredReplicas)
-                this.metadata = metadata
+                // Leave out the resourceVersion, otherwise any change to the resource since it was
+                // listed causes a conflict
+                this.metadata = V1ObjectMeta().name(name).namespace(namespace)
               }
           when (it.thing) {
             is Either.Left<*, V1Deployment, *> -> {
@@ -180,7 +229,12 @@ suspend fun scaleK8sResources(
           }
           yield()
         } catch (e: ApiException) {
-          logger.error(e.responseBody)
+          val metadata = it.thing.whichever().metadata
+          logger.error(e) {
+            "Unable to scale ${metadata?.namespace}/${metadata?.name}: ${e.responseBody}"
+          }
+          succeeded = false
         }
       }
+  return succeeded
 }
