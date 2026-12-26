@@ -1,16 +1,15 @@
 package com.growse.k8s.upsEventHandler.k8s
 
 import io.kubernetes.client.common.KubernetesObject
+import io.kubernetes.client.custom.V1Patch
 import io.kubernetes.client.openapi.ApiException
 import io.kubernetes.client.openapi.apis.AppsV1Api
 import io.kubernetes.client.openapi.apis.CoreV1Api
 import io.kubernetes.client.openapi.apis.StorageV1Api
 import io.kubernetes.client.openapi.models.V1Deployment
-import io.kubernetes.client.openapi.models.V1ObjectMeta
 import io.kubernetes.client.openapi.models.V1PodSpec
-import io.kubernetes.client.openapi.models.V1Scale
-import io.kubernetes.client.openapi.models.V1ScaleSpec
 import io.kubernetes.client.openapi.models.V1StatefulSet
+import io.kubernetes.client.util.PatchUtils
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -25,6 +24,7 @@ typealias StatefulSet = Either.Right<KubernetesObject, V1Deployment, V1StatefulS
 const val STORAGE_CLASS_LABEL_SELECTOR: String = "com.growse.k8s.nut/scale-on-battery=true"
 const val ORDER_LABEL_KEY = "com.growse.k8s.nut/scale-order"
 const val DEFAULT_ORDER_VALUE = 50
+const val ORIGINAL_REPLICAS_ANNOTATION_KEY = "com.growse.k8s.nut/original-replicas"
 const val ONLINE_DELAY_LABEL_KEY = "com.growse.k8s.nut/online-delay"
 const val DEFAULT_ONLINE_DELAY = 1 // s
 const val DEFAULT_REPLICAS = 1 // what k8s uses if the spec doesn't say
@@ -76,6 +76,84 @@ suspend fun scaleK8sResourcesWithRetry(
     delay(retryDelay)
     retryDelay = (retryDelay * 2).coerceAtMost(maxRetryDelay)
     attempt++
+  }
+}
+
+/** The replica count that was saved when this was scaled down, if it was us that scaled it down */
+private fun KubernetesObject.savedReplicas(): String? =
+    metadata?.annotations?.get(ORIGINAL_REPLICAS_ANNOTATION_KEY)
+
+/**
+ * Works out what needs doing to scale something. Scaling down saves the current replica count, and
+ * scaling up only restores things that have a saved count.
+ *
+ * This looks at the requested replicas in the spec, because the status lags behind and can still
+ * count pods that are terminating.
+ *
+ * @return what to do, or null if there's nothing to do
+ */
+private fun Either<KubernetesObject, V1Deployment, V1StatefulSet>.planScaling(
+    scaleDirection: ScaleDirection,
+): ScalableThingWithScaleFunction? {
+  val currentReplicas =
+      when (this) {
+        is Either.Left -> left.spec?.replicas
+        is Either.Right -> right.spec?.replicas
+      } ?: DEFAULT_REPLICAS
+  return when (scaleDirection) {
+    ScaleDirection.DOWN ->
+        if (currentReplicas == 0) null
+        else ScalableThingWithScaleFunction(this, currentReplicas, 0, currentReplicas)
+    ScaleDirection.UP ->
+        whichever().savedReplicas()?.let { saved ->
+          // If something else has already scaled this up, then leave the replicas as they are and
+          // just remove the saved count
+          val desiredReplicas =
+              if (currentReplicas > 0) currentReplicas else saved.toIntOrNull() ?: DEFAULT_REPLICAS
+          ScalableThingWithScaleFunction(this, currentReplicas, desiredReplicas, null)
+        }
+  }
+}
+
+/**
+ * Sets the replicas and the saved count in a single patch, so that nothing can end up scaled down
+ * without a saved count
+ */
+private fun ScalableThingWithScaleFunction.applyTo(
+    name: String,
+    namespace: String,
+    dryRun: Boolean,
+) {
+  val savedCount = replicasToSave?.let { "\"$it\"" }
+  val patch =
+      V1Patch(
+          """{"metadata":{"annotations":{"$ORIGINAL_REPLICAS_ANNOTATION_KEY":$savedCount}},"spec":{"replicas":$desiredReplicas}}""",
+      )
+  val api = AppsV1Api()
+  val dryRunValue = if (dryRun) "All" else null
+  when (thing) {
+    is Either.Left ->
+        PatchUtils.patch(
+            V1Deployment::class.java,
+            {
+              api.patchNamespacedDeployment(name, namespace, patch)
+                  .dryRun(dryRunValue)
+                  .buildCall(null)
+            },
+            V1Patch.PATCH_FORMAT_JSON_MERGE_PATCH,
+            api.apiClient,
+        )
+    is Either.Right ->
+        PatchUtils.patch(
+            V1StatefulSet::class.java,
+            {
+              api.patchNamespacedStatefulSet(name, namespace, patch)
+                  .dryRun(dryRunValue)
+                  .buildCall(null)
+            },
+            V1Patch.PATCH_FORMAT_JSON_MERGE_PATCH,
+            api.apiClient,
+        )
   }
 }
 
@@ -156,7 +234,8 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
           }
           .items
           .filter {
-            it.spec?.template?.spec.mountsAnyOf(claims, it.metadata?.namespace) ||
+            it.savedReplicas() != null ||
+                it.spec?.template?.spec.mountsAnyOf(claims, it.metadata?.namespace) ||
                 it.hasClaimTemplateUsing(storageClassNames, claims)
           }
           .map { StatefulSet(it) }
@@ -173,7 +252,8 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
           }
           .items
           .filter { deployment ->
-            deployment.metadata?.labels?.containsKey(ORDER_LABEL_KEY) ?: false ||
+            deployment.savedReplicas() != null ||
+                deployment.metadata?.labels?.containsKey(ORDER_LABEL_KEY) ?: false ||
                 deployment.spec?.template?.spec.mountsAnyOf(claims, deployment.metadata?.namespace)
           }
           .map { Deployment(it) }
@@ -191,30 +271,7 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
             (it.whichever().metadata?.labels?.get(ORDER_LABEL_KEY)?.toIntOrNull()
                 ?: DEFAULT_ORDER_VALUE)
       }
-      .map {
-        // Compare against the requested replicas in the spec. The status lags behind, and can still
-        // count pods that are terminating
-        val desiredReplicas =
-            when (scaleDirection) {
-              ScaleDirection.UP -> 1
-              ScaleDirection.DOWN -> 0
-            }
-        when (it) {
-          is StatefulSet ->
-              ScalableThingWithScaleFunction(
-                  it,
-                  it.right.spec?.replicas ?: DEFAULT_REPLICAS,
-                  desiredReplicas,
-              )
-          is Deployment ->
-              ScalableThingWithScaleFunction(
-                  it,
-                  it.left.spec?.replicas ?: DEFAULT_REPLICAS,
-                  desiredReplicas,
-              )
-        }
-      }
-      .filter { it.desiredReplicas != it.currentReplicas }
+      .mapNotNull { it.planScaling(scaleDirection) }
       .forEach {
         try {
           val metadata = it.thing.whichever().metadata
@@ -225,7 +282,7 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
             logger.error { "Skipping $fullyQualifiedName: missing name or namespace in metadata" }
             return@forEach
           }
-          if (scaleDirection == ScaleDirection.UP) {
+          if (scaleDirection == ScaleDirection.UP && it.desiredReplicas != it.currentReplicas) {
             val delay =
                 metadata.labels?.get(ONLINE_DELAY_LABEL_KEY)?.toIntOrNull() ?: DEFAULT_ONLINE_DELAY
             logger.info { "Pausing for $delay seconds before scaling $fullyQualifiedName up" }
@@ -236,27 +293,7 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
           logger.info {
             "Scaling $fullyQualifiedName from ${it.currentReplicas} replicas=${it.desiredReplicas}"
           }
-          val scale =
-              V1Scale().apply {
-                spec = V1ScaleSpec().replicas(it.desiredReplicas)
-                // Leave out the resourceVersion, otherwise any change to the resource since it was
-                // listed causes a conflict
-                this.metadata = V1ObjectMeta().name(name).namespace(namespace)
-              }
-          when (it.thing) {
-            is Either.Left<*, V1Deployment, *> -> {
-              AppsV1Api()
-                  .replaceNamespacedDeploymentScale(name, namespace, scale)
-                  .dryRun(if (dryRun) "All" else null)
-                  .execute()
-            }
-            is Either.Right<*, *, V1StatefulSet> -> {
-              AppsV1Api()
-                  .replaceNamespacedStatefulSetScale(name, namespace, scale)
-                  .dryRun(if (dryRun) "All" else null)
-                  .execute()
-            }
-          }
+          it.applyTo(name, namespace, dryRun)
           yield()
         } catch (e: ApiException) {
           val metadata = it.thing.whichever().metadata

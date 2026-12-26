@@ -6,7 +6,9 @@ I have a small k8s cluster, and it uses storage from a NAS device that exposes b
 
 ## How it works
 
-It's a single binary (and also container) that connects to a remote instance of `upsd`, and then polls the first available UPS there. If it detects that the UPS state has changed (between "OnLine", "OnBattery" and "LowBattery"), it then connects to the k8s API, finds all storage classes that are tagged with a label of `com.growse.k8s.nut/scale-on-battery=true`, then finds all deployments that have volumes with persistent volume claims using one of those storage classes, and then either scales those deployments up or down depending on the UPS status change. By default, it will scale to 1 if the new status is "OnLine", and to 0 if the status is "LowBattery".
+It's a single binary (and also container) that connects to a remote instance of `upsd`, and then polls the first available UPS there. If it detects that the UPS state has changed (between "OnLine", "OnBattery" and "LowBattery"), it then connects to the k8s API, finds all storage classes that are tagged with a label of `com.growse.k8s.nut/scale-on-battery=true`, then finds all deployments that have volumes with persistent volume claims using one of those storage classes, and then either scales those deployments up or down depending on the UPS status change. By default, it will scale to 0 if the new status is "LowBattery", and back to the original number of replicas if the status is "OnLine".
+
+When scaling down, the original number of replicas is saved in a `com.growse.k8s.nut/original-replicas` annotation on the deployment or statefulset. Only things with that annotation get scaled back up, so anything that was already at 0 stays there.
 
 ## Running
 

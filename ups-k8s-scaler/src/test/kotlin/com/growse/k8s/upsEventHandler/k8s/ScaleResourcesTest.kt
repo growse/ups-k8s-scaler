@@ -7,7 +7,6 @@ import io.kotest.matchers.collections.shouldContainExactly
 import io.kotest.matchers.collections.shouldHaveSize
 import io.kotest.matchers.shouldBe
 import io.kotest.matchers.string.shouldContain
-import io.kotest.matchers.string.shouldNotContain
 import io.kubernetes.client.openapi.ApiClient
 import io.kubernetes.client.openapi.Configuration
 import java.net.InetAddress
@@ -19,8 +18,8 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.withTimeout
 
 private const val APPS = "/apis/apps/v1"
-private const val APP_SCALE = "$APPS/namespaces/ns/deployments/app/scale"
-private const val DB_SCALE = "$APPS/namespaces/ns/statefulsets/db/scale"
+private const val APP = "$APPS/namespaces/ns/deployments/app"
+private const val DB = "$APPS/namespaces/ns/statefulsets/db"
 
 internal class ScaleResourcesTest :
     FunSpec({
@@ -39,12 +38,48 @@ internal class ScaleResourcesTest :
         }
       }
 
-      test("a scale request doesn't include the resourceVersion") {
-        val api = FakeK8sApi()
+      test("scaling down saves the original replica count in the same request") {
+        val api =
+            FakeK8sApi(deployments = listOf(workload("app", claimName = "data", specReplicas = 3)))
         scale(api) shouldBe true
-        api.scaledPaths shouldContainExactly listOf(APP_SCALE)
-        api.scaleRequests.single() shouldContain "\"replicas\":0"
-        api.scaleRequests.single() shouldNotContain "resourceVersion"
+        api.scaledPaths shouldContainExactly listOf(APP)
+        api.scaleRequests shouldContainExactly listOf(patch(replicas = 0, savedReplicas = "\"3\""))
+        api.contentTypes.single() shouldContain "application/merge-patch+json"
+      }
+
+      test("scaling up restores the original replica count and removes the saved one") {
+        val app = workload("app", claimName = "data", specReplicas = 0, savedReplicas = "3")
+        val api = FakeK8sApi(deployments = listOf(app))
+        scale(api, ScaleDirection.UP) shouldBe true
+        api.scaledPaths shouldContainExactly listOf(APP)
+        api.scaleRequests shouldContainExactly listOf(patch(replicas = 3, savedReplicas = "null"))
+      }
+
+      test("scaling up leaves alone anything without a saved replica count") {
+        val api =
+            FakeK8sApi(
+                deployments =
+                    listOf(
+                        workload("running", claimName = "data", specReplicas = 3),
+                        workload("stopped", claimName = "data", specReplicas = 0),
+                    ),
+            )
+        scale(api, ScaleDirection.UP) shouldBe true
+        api.scaledPaths.shouldBeEmpty()
+      }
+
+      test("scaling up keeps the replicas of something that's already been scaled up") {
+        val app = workload("app", claimName = "data", specReplicas = 2, savedReplicas = "3")
+        val api = FakeK8sApi(deployments = listOf(app))
+        scale(api, ScaleDirection.UP) shouldBe true
+        api.scaleRequests shouldContainExactly listOf(patch(replicas = 2, savedReplicas = "null"))
+      }
+
+      test("scaling up restores something that no longer uses a matching claim") {
+        val db = workload("db", specReplicas = 0, savedReplicas = "1")
+        val api = FakeK8sApi(deployments = emptyList(), statefulSets = listOf(db))
+        scale(api, ScaleDirection.UP) shouldBe true
+        api.scaledPaths shouldContainExactly listOf(DB)
       }
 
       test("a failed scale request is retried") {
@@ -66,10 +101,17 @@ internal class ScaleResourcesTest :
       }
 
       test("a statefulset that's still terminating is scaled back up") {
-        val db = workload("db", claimName = "data", specReplicas = 0, statusReplicas = 1)
+        val db =
+            workload(
+                "db",
+                claimName = "data",
+                specReplicas = 0,
+                statusReplicas = 1,
+                savedReplicas = "1",
+            )
         val api = FakeK8sApi(deployments = emptyList(), statefulSets = listOf(db))
         scale(api, ScaleDirection.UP) shouldBe true
-        api.scaledPaths shouldContainExactly listOf(DB_SCALE)
+        api.scaledPaths shouldContainExactly listOf(DB)
         api.scaleRequests.single() shouldContain "\"replicas\":1"
       }
 
@@ -94,14 +136,14 @@ internal class ScaleResourcesTest :
         val db = workload("db", claimName = "data")
         val api = FakeK8sApi(deployments = emptyList(), statefulSets = listOf(db))
         scale(api) shouldBe true
-        api.scaledPaths shouldContainExactly listOf(DB_SCALE)
+        api.scaledPaths shouldContainExactly listOf(DB)
       }
 
       test("a statefulset with a claim template naming the storage class is scaled") {
         val db = workload("db", claimTemplate = "vol", templateStorageClass = "nas")
         val api = FakeK8sApi(deployments = emptyList(), statefulSets = listOf(db))
         scale(api) shouldBe true
-        api.scaledPaths shouldContainExactly listOf(DB_SCALE)
+        api.scaledPaths shouldContainExactly listOf(DB)
       }
 
       test("a statefulset with a claim template using the default storage class is scaled") {
@@ -112,7 +154,7 @@ internal class ScaleResourcesTest :
                 statefulSets = listOf(workload("db", claimTemplate = "vol")),
             )
         scale(api) shouldBe true
-        api.scaledPaths shouldContainExactly listOf(DB_SCALE)
+        api.scaledPaths shouldContainExactly listOf(DB)
       }
 
       test("a statefulset isn't matched by other storage classes, statefulsets or namespaces") {
@@ -140,6 +182,7 @@ internal class ScaleResourcesTest :
       statefulSets: List<String> = emptyList(),
   ) : AutoCloseable {
     val scaledPaths = CopyOnWriteArrayList<String>()
+    val contentTypes = CopyOnWriteArrayList<String>()
     val scaleRequests = CopyOnWriteArrayList<String>()
     private val lists =
         mapOf(
@@ -156,16 +199,17 @@ internal class ScaleResourcesTest :
           createContext("/") { exchange ->
             val path = exchange.requestURI.path
             val body = exchange.requestBody.readAllBytes().decodeToString()
-            val isScale = exchange.requestMethod == "PUT"
+            val isScale = exchange.requestMethod == "PATCH"
             if (isScale) {
               scaledPaths.add(path)
               scaleRequests.add(body)
+              contentTypes.add(exchange.requestHeaders.getFirst("Content-Type"))
             }
             val failuresLeft = if (isScale) scaleFailuresLeft else listFailuresLeft
             val response =
                 when {
                   failuresLeft.getAndDecrement() > 0 -> null
-                  isScale -> body
+                  isScale -> workload(path.substringAfterLast("/"))
                   else -> lists[path]?.let { "{\"items\":[${it.joinToString()}]}" }
                 }
             val bytes = (response ?: "{}").toByteArray()
@@ -180,6 +224,9 @@ internal class ScaleResourcesTest :
     override fun close() = server.stop(0)
   }
 }
+
+private fun patch(replicas: Int, savedReplicas: String) =
+    """{"metadata":{"annotations":{"com.growse.k8s.nut/original-replicas":$savedReplicas}},"spec":{"replicas":$replicas}}"""
 
 private fun claim(name: String, namespace: String = "ns", storageClass: String = "nas") =
     """
@@ -198,9 +245,11 @@ private fun workload(
     templateStorageClass: String? = null,
     specReplicas: Int = 1,
     statusReplicas: Int = specReplicas,
+    savedReplicas: String? = null,
 ): String {
   val volumes =
       claimName?.let { "{\"name\":\"v\",\"persistentVolumeClaim\":{\"claimName\":\"$it\"}}" } ?: ""
+  val annotations = savedReplicas?.let { "\"com.growse.k8s.nut/original-replicas\":\"$it\"" } ?: ""
   val storageClass = templateStorageClass?.let { "\"storageClassName\":\"$it\"" } ?: ""
   val templates =
       claimTemplate?.let {
@@ -208,7 +257,7 @@ private fun workload(
       } ?: ""
   return """
     {
-      "metadata":{"name":"$name","namespace":"$namespace","resourceVersion":"123"},
+      "metadata":{"name":"$name","namespace":"$namespace","annotations":{$annotations}},
       "spec":{
         "replicas":$specReplicas,
         "selector":{},
