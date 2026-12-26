@@ -79,7 +79,6 @@ class Main : CliktCommand(name = "ups-k8s-scaler") {
           Configuration.setDefaultApiClient(
               Config.defaultClient().apply {
                 connectTimeout = 3.seconds.inWholeMilliseconds.toInt()
-                isDebugging = debug
               },
           )
         } catch (e: Exception) {
