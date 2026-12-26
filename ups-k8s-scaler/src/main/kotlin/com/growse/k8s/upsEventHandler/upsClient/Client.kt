@@ -169,7 +169,7 @@ class Client(
             Result.success(
                 CoroutineScope(Dispatchers.Default).launch {
                   monitorUps(upsListResponse.upsList.first())
-                }
+                },
             )
           } else {
             Result.failure(NoUPSFoundException())

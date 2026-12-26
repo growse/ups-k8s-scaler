@@ -97,7 +97,7 @@ suspend fun scaleK8sResources(
             deployment.metadata?.labels?.containsKey(ORDER_LABEL_KEY) ?: false ||
                 deployment.spec?.template?.spec?.volumes?.any {
                   persistentVolumesWithStorageClassNames.contains(
-                      it.persistentVolumeClaim?.claimName
+                      it.persistentVolumeClaim?.claimName,
                   )
                 } ?: false
           }
