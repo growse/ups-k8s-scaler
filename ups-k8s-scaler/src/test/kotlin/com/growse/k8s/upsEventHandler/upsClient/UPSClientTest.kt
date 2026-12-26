@@ -13,7 +13,7 @@ import java.util.Queue
 internal class UPSClientTest :
     FunSpec({
       test(
-          "given a LIST UPS command, when the response is incomplete, an UnexpectedResultException is returned"
+          "given a LIST UPS command, when the response is incomplete, an UnexpectedResultException is returned",
       ) {
         val transport =
             PretendTransport(
@@ -30,7 +30,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a LIST UPS command, when the response is not a list, an UnexpectedResultException is returned"
+          "given a LIST UPS command, when the response is not a list, an UnexpectedResultException is returned",
       ) {
         val transport =
             PretendTransport(
@@ -43,7 +43,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a LIST UPS command, when the response is a list but with no valid UPS entries in it, then a NoUpsFoundException is returned"
+          "given a LIST UPS command, when the response is a list but with no valid UPS entries in it, then a NoUpsFoundException is returned",
       ) {
         val transport =
             PretendTransport(
@@ -56,7 +56,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a LIST UPS command, when the response is an empty list, then a NoUpsFoundException is returned"
+          "given a LIST UPS command, when the response is an empty list, then a NoUpsFoundException is returned",
       ) {
         val transport = PretendTransport(getStatusVarResponse = "NONSENSE")
         val result = Client(transport, mapOf()).connect()
@@ -65,7 +65,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a UPS that's online, when the monitor is started, then the online callback is called"
+          "given a UPS that's online, when the monitor is started, then the online callback is called",
       ) {
         val transport =
             PretendTransport(
@@ -99,7 +99,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a UPS that's onbattery, when the monitor is started, then the onbattery callback is called"
+          "given a UPS that's onbattery, when the monitor is started, then the onbattery callback is called",
       ) {
         val transport =
             PretendTransport(
@@ -133,7 +133,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a UPS that's lowbattery, when the monitor is started, then the lowbattery callback is called"
+          "given a UPS that's lowbattery, when the monitor is started, then the lowbattery callback is called",
       ) {
         val transport =
             PretendTransport(
@@ -167,7 +167,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a UPS that's online, when the monitor is started and the status returns trailing characters, then the online callback is called"
+          "given a UPS that's online, when the monitor is started and the status returns trailing characters, then the online callback is called",
       ) {
         val transport =
             PretendTransport(
@@ -201,7 +201,7 @@ internal class UPSClientTest :
       }
 
       test(
-          "given a UPS that's online, when the monitor is started and the status returns nonsense, then no callback is called"
+          "given a UPS that's online, when the monitor is started and the status returns nonsense, then no callback is called",
       ) {
         val transport =
             PretendTransport(
