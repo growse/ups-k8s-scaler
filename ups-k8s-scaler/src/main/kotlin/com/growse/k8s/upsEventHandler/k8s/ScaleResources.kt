@@ -7,6 +7,7 @@ import io.kubernetes.client.openapi.apis.CoreV1Api
 import io.kubernetes.client.openapi.apis.StorageV1Api
 import io.kubernetes.client.openapi.models.V1Deployment
 import io.kubernetes.client.openapi.models.V1ObjectMeta
+import io.kubernetes.client.openapi.models.V1PodSpec
 import io.kubernetes.client.openapi.models.V1Scale
 import io.kubernetes.client.openapi.models.V1ScaleSpec
 import io.kubernetes.client.openapi.models.V1StatefulSet
@@ -26,6 +27,7 @@ const val ORDER_LABEL_KEY = "com.growse.k8s.nut/scale-order"
 const val DEFAULT_ORDER_VALUE = 50
 const val ONLINE_DELAY_LABEL_KEY = "com.growse.k8s.nut/online-delay"
 const val DEFAULT_ONLINE_DELAY = 1 // s
+const val DEFAULT_REPLICAS = 1 // what k8s uses if the spec doesn't say
 
 enum class ScaleDirection {
   UP,
@@ -77,6 +79,34 @@ suspend fun scaleK8sResourcesWithRetry(
   }
 }
 
+private data class NamespacedName(val namespace: String?, val name: String?)
+
+/** Whether a pod in the given namespace directly mounts any of the claims */
+private fun V1PodSpec?.mountsAnyOf(claims: Set<NamespacedName>, namespace: String?): Boolean =
+    this?.volumes?.any { volume ->
+      volume.persistentVolumeClaim?.let { NamespacedName(namespace, it.claimName) in claims }
+          ?: false
+    } ?: false
+
+/**
+ * Whether any of the claim templates use one of the storage classes. A template that relies on the
+ * default storage class doesn't name it, so also look for the claims that were created from the
+ * template, which are called `<template>-<statefulset>-<ordinal>`.
+ */
+private fun V1StatefulSet.hasClaimTemplateUsing(
+    storageClassNames: List<String>,
+    claims: Set<NamespacedName>,
+): Boolean =
+    spec?.volumeClaimTemplates?.any { template ->
+      val claimPrefix = "${template.metadata?.name}-${metadata?.name}-"
+      template.spec?.storageClassName in storageClassNames ||
+          claims.any { claim ->
+            claim.namespace == metadata?.namespace &&
+                claim.name?.startsWith(claimPrefix) == true &&
+                claim.name.removePrefix(claimPrefix).toIntOrNull() != null
+          }
+    } ?: false
+
 /**
  * Makes a single attempt at scaling everything. A failure to scale one resource doesn't stop the
  * others from being scaled.
@@ -99,8 +129,8 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
 
   yield()
 
-  // all persistent volumes using those storage classes
-  val persistentVolumesWithStorageClassNames =
+  // all persistent volume claims using those storage classes
+  val claims =
       CoreV1Api()
           .maybeListPersistentVolumeClaimForAllNamespaces()
           .getOrElse {
@@ -109,7 +139,10 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
           }
           .items
           .filter { storageClassNames.contains(it.spec?.storageClassName) }
-          .mapNotNull { it.metadata?.name }
+          .mapNotNull { claim ->
+            claim.metadata?.let { NamespacedName(it.namespace, it.name) }
+          }
+          .toSet()
 
   yield()
 
@@ -123,9 +156,8 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
           }
           .items
           .filter {
-            it.spec?.volumeClaimTemplates?.any { v1PersistentVolumeClaim ->
-              storageClassNames.contains(v1PersistentVolumeClaim.spec?.storageClassName)
-            } ?: false
+            it.spec?.template?.spec.mountsAnyOf(claims, it.metadata?.namespace) ||
+                it.hasClaimTemplateUsing(storageClassNames, claims)
           }
           .map { StatefulSet(it) }
 
@@ -142,11 +174,7 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
           .items
           .filter { deployment ->
             deployment.metadata?.labels?.containsKey(ORDER_LABEL_KEY) ?: false ||
-                deployment.spec?.template?.spec?.volumes?.any {
-                  persistentVolumesWithStorageClassNames.contains(
-                      it.persistentVolumeClaim?.claimName,
-                  )
-                } ?: false
+                deployment.spec?.template?.spec.mountsAnyOf(claims, deployment.metadata?.namespace)
           }
           .map { Deployment(it) }
 
@@ -164,6 +192,8 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
                 ?: DEFAULT_ORDER_VALUE)
       }
       .map {
+        // Compare against the requested replicas in the spec. The status lags behind, and can still
+        // count pods that are terminating
         val desiredReplicas =
             when (scaleDirection) {
               ScaleDirection.UP -> 1
@@ -173,13 +203,13 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
           is StatefulSet ->
               ScalableThingWithScaleFunction(
                   it,
-                  it.right.status?.replicas,
+                  it.right.spec?.replicas ?: DEFAULT_REPLICAS,
                   desiredReplicas,
               )
           is Deployment ->
               ScalableThingWithScaleFunction(
                   it,
-                  it.left.status?.replicas,
+                  it.left.spec?.replicas ?: DEFAULT_REPLICAS,
                   desiredReplicas,
               )
         }
@@ -204,7 +234,7 @@ private suspend fun scaleK8sResources(scaleDirection: ScaleDirection, dryRun: Bo
             }
           }
           logger.info {
-            "Scaling $fullyQualifiedName from ${it.currentReplicas ?: "unknown"} replicas=${it.desiredReplicas}"
+            "Scaling $fullyQualifiedName from ${it.currentReplicas} replicas=${it.desiredReplicas}"
           }
           val scale =
               V1Scale().apply {

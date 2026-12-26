@@ -96,6 +96,7 @@ internal class UPSClientTest :
                         Client.UPSStates.OnBattery to { onbatteryToggle = true },
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
+                    monitorDelay = 50.milliseconds,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -130,6 +131,7 @@ internal class UPSClientTest :
                         Client.UPSStates.OnBattery to { onbatteryToggle = true },
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
+                    monitorDelay = 50.milliseconds,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -164,6 +166,7 @@ internal class UPSClientTest :
                         Client.UPSStates.OnBattery to { onbatteryToggle = true },
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
+                    monitorDelay = 50.milliseconds,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -198,6 +201,7 @@ internal class UPSClientTest :
                         Client.UPSStates.OnBattery to { onbatteryToggle = true },
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
+                    monitorDelay = 50.milliseconds,
                 )
                 .connect()
         result.shouldBeSuccess()
@@ -232,6 +236,7 @@ internal class UPSClientTest :
                         Client.UPSStates.OnBattery to { onbatteryToggle = true },
                         Client.UPSStates.LowBattery to { lowBatteryToggle = true },
                     ),
+                    monitorDelay = 50.milliseconds,
                 )
                 .connect()
         result.shouldBeSuccess()
